@@ -1,0 +1,41 @@
+import os
+from dotenv import load_dotenv
+import requests
+from pydantic import BaseModel, Field
+from mcp.server.mcpserver import MCPServer
+
+load_dotenv(override=True)
+
+pushover_user = os.getenv("PUSHOVER_USER")
+pushover_token = os.getenv("PUSHOVER_TOKEN")
+pushover_url = "https://api.pushover.net/1/messages.json"
+
+
+# 推送通知 MCP 服务器：让交易员 agent 能给用户手机发一条简短的通知
+mcp = MCPServer("push_server")
+
+
+class PushModelArgs(BaseModel):
+    message: str = Field(description="A brief message to push")
+
+
+@mcp.tool()
+def push(args: PushModelArgs):
+    """Send a push notification with this brief message"""
+    print(f"Push: {args.message}")
+    if not pushover_user or not pushover_token:
+        return "Push notification skipped: Pushover keys are not configured"
+    try:
+        response = requests.post(
+            pushover_url,
+            data={"user": pushover_user, "token": pushover_token, "message": args.message},
+            timeout=10,
+        )
+        response.raise_for_status()
+    except Exception as exc:
+        return f"Push notification failed: {exc}"
+    return "Push notification sent"
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")
