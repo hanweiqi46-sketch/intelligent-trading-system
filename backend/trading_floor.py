@@ -1,7 +1,7 @@
 """
 trading_floor.py 交易大厅：启动入口，定时调度4个交易员
 """
-from .traders import Trader
+from .traders import DEFAULT_MODEL, Trader
 from .reset import ensure_strategies
 from typing import List
 import asyncio
@@ -20,32 +20,14 @@ RUN_EVERY_N_MINUTES = int(os.getenv("RUN_EVERY_N_MINUTES", "60"))
 RUN_EVEN_WHEN_MARKET_IS_CLOSED = (
     os.getenv("RUN_EVEN_WHEN_MARKET_IS_CLOSED", "false").strip().lower() == "true"
 )
-    #四人是否分别使用 DeepSeek 的不同模型
-USE_MANY_MODELS = os.getenv("USE_MANY_MODELS", "false").strip().lower() == "true"
-
 
 # 四位虚拟交易员的名字和风格标签
 names = ["守拙", "逆势", "均衡", "锐进"]
 lastnames = ["价值", "宏观", "系统", "成长"]
 
-# 是否让四位交易员分别使用 DeepSeek 的不同模型，用来对比表现；
-# 关闭时统一使用更便宜、更适合高频工具调用的 Flash
-if USE_MANY_MODELS:
-    model_names = [
-        "deepseek-v4-pro",
-        "deepseek-v4-pro",
-        "deepseek-flash",
-        "deepseek-flash",
-    ]
-    short_model_names = [
-        "DeepSeek V4 Pro",
-        "DeepSeek V4 Pro",
-        "DeepSeek Flash",
-        "DeepSeek Flash",
-    ]
-else:
-    model_names = ["deepseek-flash"] * 4
-    short_model_names = ["DeepSeek Flash"] * 4
+# 四位交易员统一使用另一台电脑上的本地千问
+model_names = [DEFAULT_MODEL] * 4
+short_model_names = ["Qwen2.5 7B"] * 4
 
 #按照姓名，偏向，模型创建四个交易员对象
 def create_traders() -> List[Trader]:

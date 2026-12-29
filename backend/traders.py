@@ -14,7 +14,8 @@ traders.py 是项目的大脑组装层：定义了 Trader
 from contextlib import AsyncExitStack
 from .accounts_client import read_accounts_resource, read_strategy_resource
 from .tracers import make_trace_id
-from agents import Agent, Tool, Runner, OpenAIChatCompletionsModel, ModelSettings, trace
+from agents import Agent, Tool, Runner, ModelSettings, trace
+from .ollama_model import OllamaToolCallModel
 from openai import AsyncOpenAI
 from dotenv import load_dotenv
 import os
@@ -30,43 +31,34 @@ from .mcp_servers import trader_mcp_servers, researcher_mcp_servers
 
 load_dotenv(override=True)
 
-# 优先使用 .env 里的 DEEPSEEK_KEY，兼容 DEEPSEEK_API_KEY
-deepseek_api_key = os.getenv("DEEPSEEK_KEY") or os.getenv("DEEPSEEK_API_KEY")
-
-DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEFAULT_MODEL = "deepseek-flash"
-DEEPSEEK_MODEL_ALIASES = {
-    "deepseek-v4-flash": "deepseek-flash",
-    "deepseek-v4-flash-vision-exp": "deepseek-flash",
-}
+# 另一台电脑上的 Ollama，通过 Tailscale 暴露 OpenAI 兼容接口
+OLLAMA_BASE_URL = (os.getenv("TAILSCALE_SERVER_URL") or "").strip().rstrip("/")
+DEFAULT_MODEL = (os.getenv("TAILSCALE_SERVER_MODEL") or "qwen2.5:7b").strip()
 
 MAX_TURNS = 30  # 一次 agent 运行中，工具调用循环最多进行的轮数
 
-# 新版 openai SDK 不允许 api_key=None，缺 key 时用占位符，避免 import 阶段就崩；
-# 真正调用时如果没配 DEEPSEEK_KEY，会在请求时报 401。
+# 新版 openai SDK 不允许 api_key=None。Ollama 不校验密钥，占位即可。
 def _openai_client(base_url: str, api_key: str | None) -> AsyncOpenAI:
-    return AsyncOpenAI(base_url=base_url, api_key=api_key or "missing-api-key")
+    return AsyncOpenAI(base_url=base_url, api_key=api_key or "ollama")
 
 
-deepseek_client = _openai_client(DEEPSEEK_BASE_URL, deepseek_api_key)
-
-
-def resolve_deepseek_model(model_name: str) -> str:
-    """把旧模型别名归一成当前 DeepSeek 官方模型名。"""
-    return DEEPSEEK_MODEL_ALIASES.get(model_name, model_name)
+ollama_client = _openai_client(
+    OLLAMA_BASE_URL or "http://127.0.0.1:11434/v1",
+    os.getenv("OLLAMA_API_KEY") or "ollama",
+)
 
 
 def get_model(model_name: str):
-    """全部模型走 DeepSeek 官方接口，密钥使用 DEEPSEEK_KEY。"""
-    return OpenAIChatCompletionsModel(
-        model=resolve_deepseek_model(model_name),
-        openai_client=deepseek_client,
+    """全部模型走另一台电脑上的本地 Ollama。"""
+    return OllamaToolCallModel(
+        model=model_name or DEFAULT_MODEL,
+        openai_client=ollama_client,
     )
 
 
-def deepseek_model_settings() -> ModelSettings:
-    """交易员和研究员都要反复调用工具，关闭思考模式以避免回传 reasoning_content 失败。"""
-    return ModelSettings(extra_body={"thinking": {"type": "disabled"}})
+def local_model_settings() -> ModelSettings:
+    """本地千问按普通工具调用运行。"""
+    return ModelSettings()
 
 #研究员agent：介绍：研究员介绍，模型，研究员对应的mcp
 async def get_researcher(mcp_servers, model_name) -> Agent:
@@ -75,7 +67,7 @@ async def get_researcher(mcp_servers, model_name) -> Agent:
         name="Researcher",
         instructions=researcher_instructions(),
         model=get_model(model_name),
-        model_settings=deepseek_model_settings(),
+        model_settings=local_model_settings(),
         mcp_servers=mcp_servers,
     )
     return researcher
@@ -107,7 +99,7 @@ class Trader:
             name=self.name,
             instructions=trader_instructions(self.name),
             model=get_model(self.model_name),
-            model_settings=deepseek_model_settings(),
+            model_settings=local_model_settings(),
             tools=[tool],
             mcp_servers=trader_mcp_servers,
         )

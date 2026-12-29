@@ -5,7 +5,14 @@ from dotenv import load_dotenv
 from pydantic import BaseModel
 
 from .database import read_account, write_account, write_log
-from .market import get_share_price, normalize_symbol
+from .market import QuoteError, get_share_price, get_trade_quote, normalize_symbol
+from .risk import (
+    check_duplicate_order,
+    check_position_limit,
+    check_price_limit,
+    check_t_plus_one,
+    order_key,
+)
 
 load_dotenv(override=True)
 
@@ -35,6 +42,8 @@ class Account(BaseModel):
     holdings: dict[str, int]
     transactions: list[Transaction]
     portfolio_value_time_series: list[tuple[str, float]]
+    last_order_key: str = ""
+    last_order_at: str = ""
 
     @classmethod
     def get(cls, name: str, create: bool = True):
@@ -50,6 +59,8 @@ class Account(BaseModel):
                 "holdings": {},
                 "transactions": [],
                 "portfolio_value_time_series": [],
+                "last_order_key": "",
+                "last_order_at": "",
             }
             write_account(name, fields)
         account = cls(**fields)
@@ -82,6 +93,8 @@ class Account(BaseModel):
         self.holdings = {}
         self.transactions = []
         self.portfolio_value_time_series = []
+        self.last_order_key = ""
+        self.last_order_at = ""
         self.save()
 
     def deposit(self, amount: float):
@@ -109,22 +122,36 @@ class Account(BaseModel):
         self.portfolio_value_time_series.append((stamp, portfolio_value))
         return portfolio_value
 
+    def _holding_prices(self) -> dict[str, float]:
+        prices: dict[str, float] = {}
+        for symbol in self.holdings:
+            try:
+                prices[symbol] = get_trade_quote(symbol).price
+            except (QuoteError, ValueError):
+                prices[symbol] = get_share_price(symbol)
+        return prices
+
     def buy_shares(self, symbol: str, quantity: int, rationale: str) -> str:
-        """在资金充足的情况下买入股票。"""
+        """在资金充足且通过风控的情况下买入股票。"""
         if quantity <= 0 or quantity % LOT_SIZE != 0:
             raise ValueError("A 股买入数量必须是正数，且为 100 股的整数倍。")
         ticker = self._canonical_symbol(symbol)
-        price = get_share_price(ticker)
-        if price <= 0:
-            raise ValueError(f"Unrecognized symbol {symbol}")
-        buy_price = price * (1 + SPREAD)
+        now = datetime.now()
+        check_duplicate_order(self.last_order_key, self.last_order_at, "buy", ticker, quantity, now)
+        quote = get_trade_quote(ticker)
+        check_price_limit("buy", quote)
+        buy_price = quote.price * (1 + SPREAD)
         total_cost = buy_price * quantity
 
         if total_cost > self.balance:
             raise ValueError("Insufficient funds to buy shares.")
 
+        prices = self._holding_prices()
+        prices[ticker] = quote.price
+        check_position_limit(self.balance, self.holdings, prices, ticker, quantity, quote.price)
+
         self.holdings[ticker] = self.holdings.get(ticker, 0) + quantity
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
         transaction = Transaction(
             symbol=ticker,
             quantity=quantity,
@@ -134,6 +161,8 @@ class Account(BaseModel):
         )
         self.transactions.append(transaction)
         self.balance -= total_cost
+        self.last_order_key = order_key("buy", ticker, quantity)
+        self.last_order_at = timestamp
         self._record_snapshot()
         self.save()
         write_log(self.name, "account", f"Bought {quantity} of {ticker}")
@@ -150,16 +179,24 @@ class Account(BaseModel):
         if quantity != held and quantity % LOT_SIZE != 0:
             raise ValueError("A 股卖出数量必须是 100 股的整数倍，清仓剩余股份除外。")
 
-        price = get_share_price(ticker)
-        if price <= 0:
-            raise ValueError(f"Unrecognized symbol {symbol}")
-        sell_price = price * (1 - SPREAD)
+        now = datetime.now()
+        check_duplicate_order(self.last_order_key, self.last_order_at, "sell", ticker, quantity, now)
+        check_t_plus_one(
+            self.holdings,
+            self.transactions,
+            ticker,
+            quantity,
+            now.strftime("%Y-%m-%d"),
+        )
+        quote = get_trade_quote(ticker)
+        check_price_limit("sell", quote)
+        sell_price = quote.price * (1 - SPREAD)
         total_proceeds = sell_price * quantity
 
         self.holdings[ticker] -= quantity
         if self.holdings[ticker] == 0:
             del self.holdings[ticker]
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
         transaction = Transaction(
             symbol=ticker,
             quantity=-quantity,
@@ -169,6 +206,8 @@ class Account(BaseModel):
         )
         self.transactions.append(transaction)
         self.balance += total_proceeds
+        self.last_order_key = order_key("sell", ticker, quantity)
+        self.last_order_at = timestamp
         self._record_snapshot()
         self.save()
         write_log(self.name, "account", f"Sold {quantity} of {ticker}")
